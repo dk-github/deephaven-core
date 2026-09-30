@@ -19,6 +19,7 @@ import io.deephaven.engine.table.impl.UpdatableTable;
 import io.deephaven.engine.table.ColumnSource;
 import io.deephaven.util.annotations.TestUseOnly;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
 import java.util.*;
@@ -30,6 +31,11 @@ abstract class BaseArrayBackedInputTable extends UpdatableTable {
      * Queue of pending changes. Only synchronized access is permitted.
      */
     private final List<PendingChange> pendingChanges = new ArrayList<>();
+    /**
+     * Changes with an asynchronous listener that have been processed on the current cycle, but whose listener has not
+     * yet been notified. Only accessed from the update thread that invokes {@link #run()}.
+     */
+    private final List<PendingChange> processedAsyncChanges = new ArrayList<>();
     /** The most recently enqueue change sequence. Only accessed under the monitor lock for {@code pendingChanges}. */
     private long enqueuedSequence = 0L;
     /**
@@ -125,6 +131,9 @@ abstract class BaseArrayBackedInputTable extends UpdatableTable {
                     processPendingTable(pendingChange.table, rowSetChangeRecorder);
                 }
                 pendingProcessed = pendingChange.sequence;
+                if (pendingChange.listener != null) {
+                    processedAsyncChanges.add(pendingChange);
+                }
             }
             pendingChanges.clear();
         }
@@ -141,6 +150,26 @@ abstract class BaseArrayBackedInputTable extends UpdatableTable {
             pendingProcessed = -1L;
             pendingChanges.notifyAll();
         }
+        // Notify asynchronous listeners only now that their change has been processed, rather than parking a thread
+        // to wait for it. A parked ForkJoinPool.commonPool() thread is unavailable to parallel operations (e.g.
+        // ConstructSnapshot) that may hold the update graph's shared lock, which would prevent the cycle that
+        // releases it.
+        processedAsyncChanges.forEach(BaseArrayBackedInputTable::notifyListener);
+        processedAsyncChanges.clear();
+    }
+
+    private static void notifyListener(@NotNull final PendingChange pendingChange) {
+        final InputTableStatusListener listener = pendingChange.listener;
+        CompletableFuture.runAsync(() -> {
+            if (pendingChange.error == null) {
+                listener.onSuccess();
+            } else {
+                listener.onError(new IllegalArgumentException(pendingChange.error));
+            }
+        }).exceptionally(ex -> {
+            listener.onError(ex);
+            return null;
+        });
     }
 
     protected abstract void processPendingTable(Table table, RowSetChangeRecorder rowSetChangeRecorder);
@@ -169,13 +198,22 @@ abstract class BaseArrayBackedInputTable extends UpdatableTable {
         @NotNull
         final Table table;
         final long sequence;
+        /**
+         * The listener to notify once this change has been processed, or null for a blocking edit.
+         */
+        @Nullable
+        final InputTableStatusListener listener;
         String error;
 
-        private PendingChange(@NotNull Table table, boolean delete) {
+        private PendingChange(
+                @NotNull final Table table,
+                final boolean delete,
+                @Nullable final InputTableStatusListener listener) {
             Assert.assertion(Thread.holdsLock(pendingChanges), "Thread.holdsLock(pendingChanges)");
             Assert.neqNull(table, "table");
             this.table = table;
             this.delete = delete;
+            this.listener = listener;
             this.sequence = ++enqueuedSequence;
         }
     }
@@ -198,7 +236,7 @@ abstract class BaseArrayBackedInputTable extends UpdatableTable {
         @Override
         public void add(@NotNull final Table newData) throws IOException {
             checkBlockingEditSafety();
-            PendingChange pendingChange = enqueueAddition(newData);
+            PendingChange pendingChange = enqueueAddition(newData, null);
             if (pendingChange != null) {
                 blockingContinuation(pendingChange);
             }
@@ -209,15 +247,14 @@ abstract class BaseArrayBackedInputTable extends UpdatableTable {
                 @NotNull final Table newData,
                 @NotNull final InputTableStatusListener listener) {
             checkAsyncEditSafety(newData);
-            final PendingChange pendingChange = enqueueAddition(newData);
-            if (pendingChange != null) {
-                asynchronousContinuation(pendingChange, listener);
-            } else {
+            if (enqueueAddition(newData, listener) == null) {
                 listener.onSuccess();
             }
         }
 
-        private PendingChange enqueueAddition(@NotNull final Table newData) {
+        private PendingChange enqueueAddition(
+                @NotNull final Table newData,
+                @Nullable final InputTableStatusListener listener) {
             validateAddOrModify(newData);
             // we want to get a clean copy of the table; that can not change out from under us or result in long reads
             // during our UGP run
@@ -227,7 +264,7 @@ abstract class BaseArrayBackedInputTable extends UpdatableTable {
             }
             final PendingChange pendingChange;
             synchronized (pendingChanges) {
-                pendingChange = new PendingChange(newDataSnapshot, false);
+                pendingChange = new PendingChange(newDataSnapshot, false, listener);
                 pendingChanges.add(pendingChange);
             }
             onPendingChange.run();
@@ -237,7 +274,7 @@ abstract class BaseArrayBackedInputTable extends UpdatableTable {
         @Override
         public void delete(@NotNull final Table table) throws IOException {
             checkBlockingEditSafety();
-            final PendingChange pendingChange = enqueueDeletion(table);
+            final PendingChange pendingChange = enqueueDeletion(table, null);
             if (pendingChange != null) {
                 blockingContinuation(pendingChange);
             }
@@ -248,15 +285,14 @@ abstract class BaseArrayBackedInputTable extends UpdatableTable {
                 @NotNull final Table table,
                 @NotNull final InputTableStatusListener listener) {
             checkAsyncEditSafety(table);
-            final PendingChange pendingChange = enqueueDeletion(table);
-            if (pendingChange != null) {
-                asynchronousContinuation(pendingChange, listener);
-            } else {
+            if (enqueueDeletion(table, listener) == null) {
                 listener.onSuccess();
             }
         }
 
-        private PendingChange enqueueDeletion(@NotNull final Table table) {
+        private PendingChange enqueueDeletion(
+                @NotNull final Table table,
+                @Nullable final InputTableStatusListener listener) {
             validateDelete(table);
             final Table oldDataSnapshot = snapshotData(table);
             if (oldDataSnapshot.size() == 0) {
@@ -264,7 +300,7 @@ abstract class BaseArrayBackedInputTable extends UpdatableTable {
             }
             final PendingChange pendingChange;
             synchronized (pendingChanges) {
-                pendingChange = new PendingChange(oldDataSnapshot, true);
+                pendingChange = new PendingChange(oldDataSnapshot, true, listener);
                 pendingChanges.add(pendingChange);
             }
             onPendingChange.run();
@@ -286,21 +322,6 @@ abstract class BaseArrayBackedInputTable extends UpdatableTable {
             if (pendingChange.error != null) {
                 throw new IOException(pendingChange.error);
             }
-        }
-
-        private void asynchronousContinuation(
-                @NotNull final PendingChange pendingChange,
-                @NotNull final InputTableStatusListener listener) {
-            CompletableFuture.runAsync(() -> waitForSequence(pendingChange.sequence)).thenAccept((v) -> {
-                if (pendingChange.error == null) {
-                    listener.onSuccess();
-                } else {
-                    listener.onError(new IllegalArgumentException(pendingChange.error));
-                }
-            }).exceptionally(ex -> {
-                listener.onError(ex);
-                return null;
-            });
         }
 
         private void checkBlockingEditSafety() {

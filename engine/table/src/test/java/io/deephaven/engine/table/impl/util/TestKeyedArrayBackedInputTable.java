@@ -14,19 +14,28 @@ import io.deephaven.engine.table.impl.TableUpdateValidator;
 import io.deephaven.engine.testutil.ControlledUpdateGraph;
 import io.deephaven.engine.testutil.junit4.EngineCleanup;
 import io.deephaven.engine.util.TableTools;
+import io.deephaven.engine.util.input.InputTableStatusListener;
 import io.deephaven.engine.util.input.InputTableUpdater;
 import io.deephaven.util.function.ThrowingRunnable;
 import org.junit.Rule;
 import org.junit.Test;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static io.deephaven.engine.testutil.TstUtils.assertTableEquals;
 import static io.deephaven.engine.util.TableTools.showWithRowSet;
+import static io.deephaven.engine.util.TableTools.intCol;
 import static io.deephaven.engine.util.TableTools.stringCol;
 import static org.junit.Assert.*;
+import static org.junit.Assume.assumeTrue;
 
 public class TestKeyedArrayBackedInputTable {
 
@@ -177,6 +186,52 @@ public class TestKeyedArrayBackedInputTable {
 
         handleDelayedRefresh(() -> inputTableUpdater.add(input2), kabut);
         assertTableEquals(input2, kabut);
+    }
+
+    @Test
+    public void testPendingAsyncEditsDoNotOccupyCommonPool() throws Exception {
+        final int parallelism = ForkJoinPool.commonPool().getParallelism();
+        assumeTrue("CompletableFuture.runAsync does not use the common pool when its parallelism is 1",
+                parallelism > 1);
+
+        final KeyedArrayBackedInputTable kabut = KeyedArrayBackedInputTable.make(TableDefinition.of(
+                ColumnDefinition.ofString("Name"),
+                ColumnDefinition.ofInt("Value")), "Name");
+        final InputTableUpdater inputTableUpdater = InputTableUpdater.from(kabut);
+        final ControlledUpdateGraph updateGraph = ExecutionContext.getContext().getUpdateGraph().cast();
+
+        // More pending edits than the common pool has threads, none of which are processed until we run a cycle
+        final int numEdits = 2 * parallelism + 4;
+        final List<InputTableStatusListener.Future> futures = new ArrayList<>(numEdits);
+        kabut.setOnPendingChange(() -> {
+        });
+        try {
+            for (int ii = 0; ii < numEdits; ++ii) {
+                final InputTableStatusListener.Future future = new InputTableStatusListener.Future();
+                inputTableUpdater.addAsync(TableTools.newTable(stringCol("Name", "N" + ii), intCol("Value", ii)),
+                        future);
+                futures.add(future);
+            }
+            assertTrue(futures.stream().noneMatch(CompletableFuture::isDone));
+
+            // Parallel operations such as ConstructSnapshot need the common pool while holding the update graph's
+            // shared lock, so pending edits waiting on the update graph must not occupy it.
+            try {
+                CompletableFuture.runAsync(() -> {
+                }).get(5, TimeUnit.SECONDS);
+            } catch (TimeoutException e) {
+                fail(numEdits + " pending asynchronous input table edits starved the common pool (parallelism="
+                        + parallelism + ")");
+            }
+        } finally {
+            kabut.setOnPendingChange(null);
+            updateGraph.runWithinUnitTestCycle(kabut::run);
+        }
+
+        for (final InputTableStatusListener.Future future : futures) {
+            future.get(30, TimeUnit.SECONDS);
+        }
+        assertEquals(numEdits, kabut.size());
     }
 
     public static void handleDelayedRefresh(final ThrowingRunnable<IOException> action,
